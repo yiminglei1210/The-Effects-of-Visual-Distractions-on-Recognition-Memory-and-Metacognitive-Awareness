@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Read the E-Prime workbook; fit pooled Test 2 d′ and meta-d′ and draw Figure 3."""
+
+
+
+import argparse
+from pathlib import Path
+import warnings
+
+import matplotlib
+matplotlib.use("Agg")  # Save PNGs even when running without a desktop.
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+from scipy.special import log_ndtr
+from scipy.stats import norm
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_EXCEL = ROOT / "data" / "merged_data_final.xlsx"
+# The two recognition blocks have different column names in the E-Prime export.
+TEST_FIELDS = {
+    1: ("TestImageFile", "Slide1.RESP", "TrialProc3"),
+    2: ("TestImageFile2", "Slide2.RESP", "TrialProc4"),
+}
+
+
+def read_trials(path, tests):
+    """Return one row per recognition judgment, keeping the item ID and key."""
+    if not path.is_file():
+        raise ValueError(f"Workbook not found: {path}. Set --excel to the path of your .xlsx file.")
+
+    required = {"Subject"}
+    for test in tests:
+        required.update(TEST_FIELDS[test][:2])
+
+    # The original export uses row 1 for a file path and row 2 for the header.
+    # Also accept the same table with that first row removed or its sheet renamed.
+    with pd.ExcelFile(path, engine="openpyxl") as book:
+        sheets = ["merged_data_final"] if "merged_data_final" in book.sheet_names else book.sheet_names
+        matches = []
+        for name in sheets:
+            top = book.parse(name, header=None, nrows=5)
+            for header, cells in top.iterrows():
+                if required.issubset(cells.dropna().astype(str).str.strip()):
+                    matches.append((name, header))
+                    break
+        if len(matches) != 1:
+            columns = ", ".join(sorted(required))
+            raise ValueError(f"Expected one data sheet with these headers in its first five rows: {columns}. "
+                             f"Matching sheets: {[name for name, _ in matches]}.")
+        sheet, header = matches[0]
+        wanted = required | {"Procedure"}
+        data = book.parse(sheet, header=header, usecols=lambda col: str(col).strip() in wanted)
+        data.columns = data.columns.str.strip()
+
+    blocks = []
+    for test in tests:
+        image_field, key_field, procedure = TEST_FIELDS[test]
+        is_trial = data[image_field].notna() | data[key_field].notna()
+        if "Procedure" in data:
+            is_trial |= data["Procedure"].eq(procedure)
+        block = data.loc[is_trial, ["Subject", image_field, key_field]].copy()
+        if block.empty:
+            raise ValueError(f"No recognition trials found for Test {test}.")
+        block.columns = ["subject", "image", "key"]
+        block["subject"] = block["subject"].astype("string").str.strip()
+        filename = block["image"].astype("string").str.strip().str.replace('\\', "/", regex=False)
+        filename = filename.str.rsplit("/", n=1).str[-1]
+        pattern = rf"(?i)^test[\s_-]*{test}[\s_-]+(\d+)\.(?:png|jpe?g|bmp|webp)$"
+        item = pd.to_numeric(filename.str.extract(pattern, expand=False), errors="coerce")
+        key = pd.to_numeric(block["key"], errors="coerce")
+        valid = (block["subject"].notna() & block["subject"].ne("") &
+                 item.isin(range(1, 11)) & key.isin([1, 2, 3, 4]))
+        if not valid.all():
+            idx = block.index[~valid][0]
+            raise ValueError(f"Test {test}, Excel row {idx + header + 2}: "
+                             f"check Subject, {image_field}={block.at[idx, 'image']!r} "
+                             f"and {key_field}={block.at[idx, 'key']!r}. Expected item 1–10 and key 1–4.")
+        block["test"] = test
+        block["item"] = item.astype(int)
+        block["key"] = key.astype(int)
+        blocks.append(block[["subject", "test", "item", "key"]])
+
+    trials = pd.concat(blocks, ignore_index=True)
+    duplicated = trials.duplicated(["subject", "test", "item"])
+    if duplicated.any():
+        row = trials.loc[duplicated].iloc[0]
+        raise ValueError(f"More than one judgment for subject {row.subject}, test {row.test}, item {row.item}. "
+                         "Check for repeated sessions or a duplicated export.")
+    block_sizes = trials.groupby(["subject", "test"]).size()
+    if (block_sizes < 10).any():
+        warnings.warn("Some recognition blocks contain fewer than ten items. Denominators use recorded trials.")
+    trials["original"] = trials["item"].ge(6)       # Items 1–5 are modified lures.
+    trials["old"] = trials["key"].isin([1, 2])      # Keys 1 and 2 both mean “old”.
+    trials["correct"] = trials["original"].eq(trials["old"])
+    return trials
+
+
+def pooled_rates(hits, n_original, false_alarms, n_lure):
+    """Use observed pooled rates, with a log-linear correction at a 0 or 1 endpoint."""
+    if n_original == 0 or n_lure == 0:
+        raise ValueError("Each d′ estimate needs at least one original and one modified lure.")
+    hit_rate = hits / n_original
+    fa_rate = false_alarms / n_lure
+    corrected = hit_rate in (0, 1) or fa_rate in (0, 1)
+    if corrected:
+        hit_rate = (hits + 0.5) / (n_original + 1)
+        fa_rate = (false_alarms + 0.5) / (n_lure + 1)
+    return hit_rate, fa_rate, corrected
+
+
+TITLE = "Figure 3   Recognition and metacognitive sensitivity in Test 2"
+OUTPUT_NAME = "03_metacognition.png"
+COLORS = ["#46709A", "#D55E00"]  # Type 1 d′, meta-d′
+RESPONSE_LABELS = ["High-confidence old", "Low-confidence old", "High-confidence new", "Low-confidence new"]
+
+
+def confidence_counts(trials):
+    # Rows: original, modified lure. Columns: high old, low old, high new, low new.
+    tally = pd.crosstab(trials["original"], trials["key"])
+    return tally.reindex(index=[True, False], columns=[1, 2, 3, 4], fill_value=0).to_numpy(dtype=int)
+
+
+def fit_meta_d(counts, d_prime, hit_rate, fa_rate):
+    """Equal-variance meta-d′ using confidence conditional on stimulus and old/new response."""
+    if abs(d_prime) < 1e-8:
+        raise ValueError("Type 1 d′ is zero; relative criterion and M-ratio are undefined.")
+    if (counts.sum(axis=0) == 0).any():
+        raise ValueError("The confidence fit needs high and low ratings on both old and new responses.")
+
+    # Equal-variance Type 1 criterion as a fraction of d′, held fixed in the meta-d′ model.
+    relative_criterion = -(norm.ppf(hit_rate) + norm.ppf(fa_rate)) / (2 * d_prime)
+
+    def loss(parameters):
+        meta_d, new_distance, old_distance = parameters
+        meta_criterion = relative_criterion * meta_d
+        log_likelihood = 0.0
+        # The latent evidence means are +meta-d′/2 (original) and −meta-d′/2 (lure).
+        for observed, mean in zip(counts, [meta_d / 2, -meta_d / 2]):
+            boundary = meta_criterion - mean
+            # Each numerator is the high-confidence tail; the denominator is the old/new tail.
+            log_high_old = log_ndtr(-boundary - old_distance) - log_ndtr(-boundary)
+            log_high_new = log_ndtr(boundary - new_distance) - log_ndtr(boundary)
+            for start, log_high in [(0, log_high_old), (2, log_high_new)]:
+                log_high = min(log_high, -np.finfo(float).eps)
+                log_low = np.log(-np.expm1(log_high))   # log(1 − exp(log_high))
+                log_likelihood += observed[start] * log_high + observed[start + 1] * log_low
+        return -log_likelihood
+
+    bounds = [(-8, 8), (0.0001, 8), (0.0001, 8)]
+    result = minimize(loss, [np.clip(d_prime, -7.9, 7.9), 0.5, 0.5], method="L-BFGS-B", bounds=bounds)
+    if not result.success or not np.isfinite(result.fun):
+        raise ValueError(f"The meta-d′ fit did not converge ({result.message}).")
+    for estimate, (low, high) in zip(result.x, bounds):
+        if min(estimate - low, high - estimate) < 1e-5:
+            raise ValueError("The meta-d′ fit reached a parameter bound.")
+    return float(result.x[0])
+
+
+def main(path):
+    trials = read_trials(path, (2,))
+    counts = confidence_counts(trials)
+    hits, false_alarms = counts[:, :2].sum(axis=1)
+    n_original, n_lure = counts.sum(axis=1)
+    hit_rate, fa_rate, corrected = pooled_rates(hits, n_original, false_alarms, n_lure)
+    d_prime = norm.ppf(hit_rate) - norm.ppf(fa_rate)
+    labels = ["d′", "meta-d′"]
+    rows = [[name, int(original), int(lure)] for name, (original, lure) in zip(RESPONSE_LABELS, counts.T)]
+    notes = [f"All {len(trials)} Test 2 judgments pooled across {trials['subject'].nunique()} participants. "
+             "Equal-variance confidence model."]
+    try:
+        meta_d = fit_meta_d(counts, d_prime, hit_rate, fa_rate)
+        efficiency = meta_d / d_prime
+        notes.append(f"Metacognitive efficiency (meta-d′ / d′) = {efficiency:.2f}.")
+        print(f"Pooled d′ = {d_prime:.5f}, meta-d′ = {meta_d:.5f}, M-ratio = {efficiency:.5f}.")
+    except ValueError as exc:
+        meta_d = np.nan
+        notes.append("Meta-d′ and M-ratio could not be estimated. See terminal for details.")
+        print(f"Pooled d′ = {d_prime:.5f}. Meta-d′ and M-ratio unavailable: {exc}")
+    if corrected:
+        notes[1] += " Pooled d′ uses an endpoint correction."
+    high = trials["key"].isin([1, 3])
+    details = []
+    for level, group in [("high", trials.loc[high]), ("low", trials.loc[~high])]:
+        correct = int(group["correct"].sum())
+        rate = f"{correct}/{len(group)} ({correct/len(group):.1%})" if len(group) else "no trials"
+        details.append(f"{level} confidence {rate}")
+    notes.append("Correct by confidence: " + ", ".join(details) + ".")
+    print(notes[-1])
+    print(pd.DataFrame(counts.T, index=RESPONSE_LABELS, columns=["Original", "Modified lure"]).to_string())
+    # Descriptive follow-up on the three meme-linked items, using the same scored keys.
+    meme = trials.loc[trials["item"].isin([1, 4, 7])].copy()
+    if not meme.empty:
+        meme["confidence"] = np.where(meme["key"].isin([1, 3]), "high", "low")
+        by_item = meme.groupby(["item", "confidence"])["correct"].agg(["sum", "size"])
+        print("Meme-linked items: correct / all judgments at each confidence level.")
+        print(by_item.rename(columns={"sum": "correct", "size": "all"}).to_string())
+    return draw_figure(labels, [d_prime, meta_d], "Sensitivity (SDT units)",
+                       ["Response", "Original", "Modified lure"], rows, notes)
+
+
+def draw_figure(labels, values, ylabel, headers, rows, notes, *, errors=None):
+    """Draw the estimates beside their source counts and save this figure."""
+    fig, (ax, table_ax) = plt.subplots(
+        1, 2, figsize=(10.4, 4.9), gridspec_kw={"width_ratios": [1, 1.4]}
+    )
+    fig.subplots_adjust(left=0.083, right=0.975, top=0.79, bottom=0.31, wspace=0.22)
+    fig.suptitle(TITLE, x=0.055, y=0.95, ha="left", fontsize=19, weight="bold", color="#1c3547")
+
+    finite = [float(v) for v in values if np.isfinite(v)]
+    extents = list(finite) + [0.0]
+    if errors is not None:
+        for value, error in zip(values, errors):
+            extents.extend([value - error, value + error])
+    low, high = min(extents), max(extents)
+    margin = max(0.4, (high - low) * 0.23)
+    ax.set_ylim(low - margin if low < 0 else 0.0, max(3.2, high + margin))
+    for i, value in enumerate(values):
+        if np.isfinite(value):
+            err = None if errors is None else errors[i]
+            bar = ax.bar(i, value, width=0.55, color=COLORS[i], yerr=err, capsize=5, zorder=3)
+            ax.bar_label(bar, labels=[f"{value:.2f}"], padding=5, weight="bold")
+        else:
+            ax.annotate("n/a", (i, 0), xytext=(0, 5), textcoords="offset points", ha="center")
+    ax.set_xticks(range(len(labels)), labels)
+    ax.set_xlim(-0.55, len(labels) - 0.45)
+    ax.set_ylabel(ylabel)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", color="#e6ecef", linewidth=0.7)
+    ax.set_axisbelow(True)
+
+    table_ax.axis("off")
+    table = table_ax.table(cellText=rows, colLabels=headers, cellLoc="center",
+                           colWidths=[0.48, 0.26, 0.26], bbox=[0, 0.04, 1, 0.92])
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    for (row, col), cell in table.get_celld().items():
+        cell.set_edgecolor("white")
+        if row == 0:
+            cell.set_facecolor("#244052")
+            cell.get_text().set_color("white")
+            cell.get_text().set_weight("bold")
+        else:
+            cell.set_facecolor(["#eef3f5", "#e1ebef"][row % 2])
+            if col == 0:
+                cell.get_text().set_ha("left")
+    fig.text(0.055, 0.06, "\n".join(notes), fontsize=9.8, linespacing=1.52, color="#263e4a")
+    output = ROOT / "figures" / OUTPUT_NAME
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=300, facecolor="white")
+    plt.close(fig)
+    print(f"Saved {output}")
+    return output
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--excel", type=Path, default=DEFAULT_EXCEL,
+                        help="Path to the E-Prime .xlsx workbook (default: data/merged_data_final.xlsx).")
+    args = parser.parse_args()
+    try:
+        main(args.excel.expanduser())
+    except ValueError as exc:
+        parser.exit(2, f"Input error: {exc}\n")

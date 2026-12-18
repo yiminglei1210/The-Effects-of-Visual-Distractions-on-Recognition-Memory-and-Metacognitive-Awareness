@@ -1,0 +1,217 @@
+"""Read the E-Prime workbook; draw Figure 1 from individual recognition scores."""
+
+
+
+import argparse
+from pathlib import Path
+import warnings
+
+import matplotlib
+matplotlib.use("Agg")  # Save PNGs even when running without a desktop.
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.stats import norm, ttest_rel
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_EXCEL = ROOT / "data" / "merged_data_final.xlsx"
+# The two recognition blocks have different column names in the E-Prime export.
+TEST_FIELDS = {
+    1: ("TestImageFile", "Slide1.RESP", "TrialProc3"),
+    2: ("TestImageFile2", "Slide2.RESP", "TrialProc4"),
+}
+
+
+def read_trials(path, tests):
+    """Return one row per recognition judgment, keeping the item ID and key."""
+    if not path.is_file():
+        raise ValueError(f"Workbook not found: {path}. Set --excel to the path of your .xlsx file.")
+
+    required = {"Subject"}
+    for test in tests:
+        required.update(TEST_FIELDS[test][:2])
+
+    # The original export uses row 1 for a file path and row 2 for the header.
+    # Also accept the same table with that first row removed or its sheet renamed.
+    with pd.ExcelFile(path, engine="openpyxl") as book:
+        sheets = ["merged_data_final"] if "merged_data_final" in book.sheet_names else book.sheet_names
+        matches = []
+        for name in sheets:
+            top = book.parse(name, header=None, nrows=5)
+            for header, cells in top.iterrows():
+                if required.issubset(cells.dropna().astype(str).str.strip()):
+                    matches.append((name, header))
+                    break
+        if len(matches) != 1:
+            columns = ", ".join(sorted(required))
+            raise ValueError(f"Expected one data sheet with these headers in its first five rows: {columns}. "
+                             f"Matching sheets: {[name for name, _ in matches]}.")
+        sheet, header = matches[0]
+        wanted = required | {"Procedure"}
+        data = book.parse(sheet, header=header, usecols=lambda col: str(col).strip() in wanted)
+        data.columns = data.columns.str.strip()
+
+    blocks = []
+    for test in tests:
+        image_field, key_field, procedure = TEST_FIELDS[test]
+        is_trial = data[image_field].notna() | data[key_field].notna()
+        if "Procedure" in data:
+            is_trial |= data["Procedure"].eq(procedure)
+        block = data.loc[is_trial, ["Subject", image_field, key_field]].copy()
+        if block.empty:
+            raise ValueError(f"No recognition trials found for Test {test}.")
+        block.columns = ["subject", "image", "key"]
+        block["subject"] = block["subject"].astype("string").str.strip()
+        filename = block["image"].astype("string").str.strip().str.replace('\\', "/", regex=False)
+        filename = filename.str.rsplit("/", n=1).str[-1]
+        pattern = rf"(?i)^test[\s_-]*{test}[\s_-]+(\d+)\.(?:png|jpe?g|bmp|webp)$"
+        item = pd.to_numeric(filename.str.extract(pattern, expand=False), errors="coerce")
+        key = pd.to_numeric(block["key"], errors="coerce")
+        valid = (block["subject"].notna() & block["subject"].ne("") &
+                 item.isin(range(1, 11)) & key.isin([1, 2, 3, 4]))
+        if not valid.all():
+            idx = block.index[~valid][0]
+            raise ValueError(f"Test {test}, Excel row {idx + header + 2}: "
+                             f"check Subject, {image_field}={block.at[idx, 'image']!r} "
+                             f"and {key_field}={block.at[idx, 'key']!r}. Expected item 1–10 and key 1–4.")
+        block["test"] = test
+        block["item"] = item.astype(int)
+        block["key"] = key.astype(int)
+        blocks.append(block[["subject", "test", "item", "key"]])
+
+    trials = pd.concat(blocks, ignore_index=True)
+    duplicated = trials.duplicated(["subject", "test", "item"])
+    if duplicated.any():
+        row = trials.loc[duplicated].iloc[0]
+        raise ValueError(f"More than one judgment for subject {row.subject}, test {row.test}, item {row.item}. "
+                         "Check for repeated sessions or a duplicated export.")
+    block_sizes = trials.groupby(["subject", "test"]).size()
+    if (block_sizes < 10).any():
+        warnings.warn("Some recognition blocks contain fewer than ten items. Denominators use recorded trials.")
+    trials["original"] = trials["item"].ge(6)       # Items 1–5 are modified lures.
+    trials["old"] = trials["key"].isin([1, 2])      # Keys 1 and 2 both mean “old”.
+    trials["correct"] = trials["original"].eq(trials["old"])
+    return trials
+
+
+TITLE = "Figure 1   Recognition sensitivity by test"
+OUTPUT_NAME = "01_memory.png"
+COLORS = ["#0072B2", "#E69F00"]  # Test 1, Test 2
+
+
+def participant_scores(trials):
+    """Compute one d′ per participant in each test before averaging."""
+    scored = trials.assign(
+        lure=~trials["original"], hit=trials["original"] & trials["old"],
+        false_alarm=~trials["original"] & trials["old"],
+    )
+    counts = scored.groupby(["subject", "test"]).agg(
+        originals=("original", "sum"), lures=("lure", "sum"), hits=("hit", "sum"),
+        false_alarms=("false_alarm", "sum"), correct=("correct", "sum"), total=("key", "size"),
+    )
+    if (counts[["originals", "lures"]] == 0).any().any():
+        raise ValueError("Individual d′ needs at least one original and one lure per participant and test.")
+    hit_rate = (counts["hits"] + 0.5) / (counts["originals"] + 1)
+    fa_rate = (counts["false_alarms"] + 0.5) / (counts["lures"] + 1)
+    counts["d_prime"] = norm.ppf(hit_rate) - norm.ppf(fa_rate)
+    return counts
+
+
+def main(path):
+    trials = read_trials(path, (1, 2))
+    scores = participant_scores(trials)
+    paired = scores["d_prime"].unstack("test")
+    if paired.isna().any().any():
+        raise ValueError("Figure 1 requires a Test 1 and a Test 2 block for each participant.")
+    n = len(paired)
+    labels = ["Test 1", "Test 2"]
+    values = paired.mean().to_list()
+    sems = paired.sem().to_list() if n > 1 else None
+    totals = scores.groupby("test").sum()
+    rows = [
+        ["Hits / originals", *[f"{r.hits}/{r.originals}" for r in totals.itertuples()]],
+        ["False alarms / lures", *[f"{r.false_alarms}/{r.lures}" for r in totals.itertuples()]],
+        ["Correct / all trials", *[f"{r.correct}/{r.total}" for r in totals.itertuples()]],
+        ["Accuracy", *[f"{r.correct/r.total:.1%}" for r in totals.itertuples()]],
+    ]
+    uncertainty = "Error bars show ±1 SEM." if sems is not None else "SEM requires two or more participants."
+    notes = [f"Mean individual d′ across {n} participants. {uncertainty}",
+             "d′ = Z(hit rate) − Z(false-alarm rate). Each individual rate uses (count + 0.5) / (trials + 1)."]
+    print(f"Read {len(trials)} judgments from {n} participants.")
+    for i, (label, value) in enumerate(zip(labels, values)):
+        error_text = f" ± {sems[i]:.4f} SEM" if sems is not None else ""
+        print(f"{label}: mean d′ = {value:.4f}{error_text}")
+    # Participants did both tests. The inferential comparison uses matched individuals.
+    difference = paired[1] - paired[2]
+    if n > 1 and difference.std() > 1e-12:
+        result = ttest_rel(paired[1], paired[2])
+        notes.append(f"Paired t test (Test 1 − Test 2): t({n-1}) = {result.statistic:.2f}, "
+                     f"two-sided p = {result.pvalue:.3g}. Test order was fixed.")
+        print(notes[-1])
+    return draw_figure(labels, values, "Mean individual d′", ["Measure", *labels], rows, notes, errors=sems)
+
+
+def draw_figure(labels, values, ylabel, headers, rows, notes, *, errors=None):
+    """Draw the estimates beside their source counts and save this figure."""
+    fig, (ax, table_ax) = plt.subplots(
+        1, 2, figsize=(10.4, 4.9), gridspec_kw={"width_ratios": [1, 1.4]}
+    )
+    fig.subplots_adjust(left=0.083, right=0.975, top=0.79, bottom=0.31, wspace=0.22)
+    fig.suptitle(TITLE, x=0.055, y=0.95, ha="left", fontsize=19, weight="bold", color="#1c3547")
+
+    finite = [float(v) for v in values if np.isfinite(v)]
+    extents = list(finite) + [0.0]
+    if errors is not None:
+        for value, error in zip(values, errors):
+            extents.extend([value - error, value + error])
+    low, high = min(extents), max(extents)
+    margin = max(0.4, (high - low) * 0.23)
+    ax.set_ylim(low - margin if low < 0 else 0.0, max(3.2, high + margin))
+    for i, value in enumerate(values):
+        if np.isfinite(value):
+            err = None if errors is None else errors[i]
+            bar = ax.bar(i, value, width=0.55, color=COLORS[i], yerr=err, capsize=5, zorder=3)
+            ax.bar_label(bar, labels=[f"{value:.2f}"], padding=5, weight="bold")
+        else:
+            ax.annotate("n/a", (i, 0), xytext=(0, 5), textcoords="offset points", ha="center")
+    ax.set_xticks(range(len(labels)), labels)
+    ax.set_xlim(-0.55, len(labels) - 0.45)
+    ax.set_ylabel(ylabel)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", color="#e6ecef", linewidth=0.7)
+    ax.set_axisbelow(True)
+
+    table_ax.axis("off")
+    table = table_ax.table(cellText=rows, colLabels=headers, cellLoc="center",
+                           colWidths=[0.48, 0.26, 0.26], bbox=[0, 0.04, 1, 0.92])
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    for (row, col), cell in table.get_celld().items():
+        cell.set_edgecolor("white")
+        if row == 0:
+            cell.set_facecolor("#244052")
+            cell.get_text().set_color("white")
+            cell.get_text().set_weight("bold")
+        else:
+            cell.set_facecolor(["#eef3f5", "#e1ebef"][row % 2])
+            if col == 0:
+                cell.get_text().set_ha("left")
+    fig.text(0.055, 0.06, "\n".join(notes), fontsize=9.8, linespacing=1.52, color="#263e4a")
+    output = ROOT / "figures" / OUTPUT_NAME
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=300, facecolor="white")
+    plt.close(fig)
+    print(f"Saved {output}")
+    return output
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--excel", type=Path, default=DEFAULT_EXCEL,
+                        help="Path to the E-Prime .xlsx workbook (default: data/merged_data_final.xlsx).")
+    args = parser.parse_args()
+    try:
+        main(args.excel.expanduser())
+    except ValueError as exc:
+        parser.exit(2, f"Input error: {exc}\n")
